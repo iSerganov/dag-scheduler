@@ -5,81 +5,82 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 
 	"github.com/iSerganov/dag-scheduler/dag"
 )
 
-// ErrExhausted is returned by RunNext when all tasks have already been executed.
+// ErrExhausted is returned by RunNext when no task is ready to run.
 var ErrExhausted = errors.New("scheduler: no remaining tasks")
 
 // ErrTaskInProgress is returned by RunNext when a previous task is still running.
 var ErrTaskInProgress = errors.New("scheduler: task in progress")
 
+var errGoexit = errors.New("task called runtime.Goexit")
+
+// PanicError is the error Run and RunNext report for a task that panicked.
+type PanicError struct {
+	// Value is the value passed to panic.
+	Value any
+	// Stack is the stack trace captured when the panic was recovered.
+	Stack []byte
+}
+
+// Error returns the panic value without the stack trace.
+func (e *PanicError) Error() string {
+	return fmt.Sprintf("panicked: %v", e.Value)
+}
+
+// Unwrap returns the panic value if it is an error, and nil otherwise.
+func (e *PanicError) Unwrap() error {
+	err, _ := e.Value.(error)
+
+	return err
+}
+
 // stepState holds the mutable state used by RunNext between calls.
 type stepState struct {
 	counters map[uint64]int
 	queue    []*dag.Node
-	head     int // index of the next element to dequeue; avoids O(N) slice shifts
+	failed   []*dag.Node // queued again by the next AddTask
 }
 
 // Scheduler builds a DAG of tasks and executes them with maximum parallelism:
 // a task starts as soon as all its declared dependencies finish.
 type Scheduler struct {
-	mu      sync.RWMutex
+	mu      sync.Mutex
 	d       *dag.DAG
-	byID    map[uint64]*dag.Node
-	step    *stepState  // nil until the first RunNext call; reset by AddTask
+	step    *stepState  // nil until the first RunNext call; extended by AddTask
 	running atomic.Bool // true while a RunNext task is executing
 }
 
 // New returns a ready-to-use Scheduler.
 func New() *Scheduler {
-	return &Scheduler{
-		d:    dag.New(),
-		byID: make(map[uint64]*dag.Node),
-	}
+	return &Scheduler{d: dag.New()}
 }
 
 // AddTask registers t with an optional list of dependency tasks.
 // Every dependency must have been added before the task that depends on it.
-// Registering a duplicate task ID or referencing an unregistered dependency
-// returns an error; the Scheduler remains usable after such an error.
+// Registering a duplicate task ID returns an error wrapping dag.ErrNodeExists,
+// and referencing an unregistered dependency one wrapping dag.ErrNodeNotFound;
+// the Scheduler remains usable after such an error.
 // Returns an error if t or any dep is nil.
 func (s *Scheduler) AddTask(t dag.Task, deps ...dag.Task) error {
-	if t == nil {
-		return errors.New("scheduler: task must not be nil")
-	}
-
-	for i, dep := range deps {
-		if dep == nil {
-			return fmt.Errorf("scheduler: dependency at index %d must not be nil", i)
-		}
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, ok := s.byID[t.ID()]; ok {
-		return fmt.Errorf("scheduler: task %q (id=%d) already registered", t.Name(), t.ID())
-	}
+	n := &dag.Node{Task: t, Deps: deps}
 
-	for _, dep := range deps {
-		if _, ok := s.byID[dep.ID()]; !ok {
-			return fmt.Errorf("scheduler: unknown dependency %q (id=%d) for task %q",
-				dep.Name(), dep.ID(), t.Name())
-		}
-	}
-
-	node := &dag.Node{Task: t, Deps: deps}
-	err := s.d.AddNode(node)
+	err := s.d.AddNode(n)
 	if err != nil {
 		return fmt.Errorf("scheduler: %w", err)
 	}
 
-	s.byID[t.ID()] = node
-	s.step = nil // invalidate any in-progress step state
+	if s.step != nil {
+		s.step.add(n)
+	}
 
 	return nil
 }
@@ -89,9 +90,6 @@ func (s *Scheduler) AddTask(t dag.Task, deps ...dag.Task) error {
 // of the DAG; tasks with no dependency relationship may appear in any relative
 // order. Returns an error if the graph contains a cycle.
 func (s *Scheduler) ExecutionPlan() ([]string, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	sorted, err := s.d.Sort()
 	if err != nil {
 		return nil, err
@@ -109,76 +107,40 @@ func (s *Scheduler) ExecutionPlan() ([]string, error) {
 // respecting dependency order.
 //
 // Returns ErrTaskInProgress immediately if a RunNext task is currently executing.
-// The first task error is captured and returned after the graph fully drains.
-// When a task fails (or ctx is cancelled), its dependents are skipped rather
-// than started, so the scheduler always terminates cleanly.
+// Task errors are joined with errors.Join, in the order they occurred, and
+// returned after the graph fully drains. Each names the task that failed.
+// When a task fails (returns an error or panics), its direct and transitive
+// dependents are skipped; tasks that do not depend on it still run.
+// When ctx is cancelled, tasks that have not started yet are skipped, and Run
+// returns ctx.Err() unless a task failed.
 func (s *Scheduler) Run(ctx context.Context) error {
 	if !s.running.CompareAndSwap(false, true) {
 		return ErrTaskInProgress
 	}
 	defer s.running.Store(false)
 
-	// SortAndSnapshot acquires d.mu once and returns the topological order,
-	// per-node in-degree snapshot, and adjacency list — all consistent.
-	// Holding s.mu.RLock while calling it prevents concurrent AddTask (which
-	// takes the write lock) from mutating the DAG during the snapshot.
-	s.mu.RLock()
 	snap, err := s.d.SortAndSnapshot()
-
-	s.mu.RUnlock()
-
 	if err != nil {
 		return err
 	}
 
-	nodes, rawDeg, adjSnap := snap.Sorted, snap.InDeg, snap.Dependents
+	e := newExecution(snap)
 
-	// Pre-allocate all atomic counters in one slice to avoid N separate heap
-	// allocations — pointers into a single backing array are just as valid.
-	atomicBacking := make([]atomic.Int32, len(rawDeg))
-	counters := make(map[uint64]*atomic.Int32, len(rawDeg))
-	i := 0
-
-	for id, deg := range rawDeg {
-		atomicBacking[i].Store(int32(deg))
-		counters[id] = &atomicBacking[i]
-		i++
-	}
-
-	var (
-		wg      sync.WaitGroup
-		errOnce sync.Once
-		runErr  error
-		failed  atomic.Bool
-	)
-
-	var runNode func(n *dag.Node)
-	runNode = func(n *dag.Node) {
-		// Skip execution but still drain the subgraph so the WaitGroup settles.
-		if ctx.Err() != nil || failed.Load() {
-			drainDependents(n, adjSnap, counters, &wg, runNode)
-
-			return
-		}
-
-		err := n.Task.Run(ctx)
-		if err != nil {
-			errOnce.Do(func() { runErr = err })
-			failed.Store(true)
-		}
-
-		drainDependents(n, adjSnap, counters, &wg, runNode)
-	}
-
-	for _, n := range nodes {
-		if counters[n.Task.ID()].Load() == 0 {
-			wg.Go(func() { runNode(n) })
+	// Pick roots from the snapshot: a task started earlier in this loop may
+	// already have dropped a dependent's live counter to zero and started it.
+	for _, n := range snap.Sorted {
+		if snap.InDeg[n.Task.ID()] == 0 {
+			e.start(ctx, n)
 		}
 	}
 
-	wg.Wait()
+	e.wg.Wait()
 
-	return runErr
+	if len(e.errs) == 0 && e.cancelled.Load() {
+		return ctx.Err()
+	}
+
+	return errors.Join(e.errs...)
 }
 
 // RunNext executes exactly one task that is currently ready (all dependencies
@@ -188,9 +150,14 @@ func (s *Scheduler) Run(ctx context.Context) error {
 //
 // Returns ErrTaskInProgress immediately if called while a previous RunNext task
 // is still executing.
-// Returns ErrExhausted when every task has already been executed.
-// Returns the task's error if the task itself fails; subsequent RunNext calls
-// continue from where the queue left off.
+// Returns ErrExhausted when no task is ready: every task has been executed, or
+// every remaining task depends on a failed one.
+// Returns ctx.Err() without running a task if ctx is already cancelled; the next
+// call with a live context runs that task.
+// Returns the task's error if the task fails (returns an error or panics). As in
+// Run, a failed task's dependents are skipped: the failed task stays registered
+// and its dependents are not queued, while independent tasks stay runnable. A
+// later Run, or RunNext after the next AddTask, runs the failed task again.
 func (s *Scheduler) RunNext(ctx context.Context) error {
 	if !s.running.CompareAndSwap(false, true) {
 		return ErrTaskInProgress
@@ -217,61 +184,176 @@ func (s *Scheduler) RunNext(ctx context.Context) error {
 		s.step = st
 	}
 
-	if s.step.head >= len(s.step.queue) {
+	if len(s.step.queue) == 0 {
 		s.mu.Unlock()
 
 		return ErrExhausted
 	}
 
-	n := s.step.queue[s.step.head]
-	s.step.head++
+	if ctx.Err() != nil {
+		s.mu.Unlock()
 
-	// Capture dependents now, while holding s.mu, so the post-task update
-	// is independent of any concurrent AddTask that may set s.step to nil.
-	dependents := s.d.Dependents(n.Task.ID())
-	s.mu.Unlock()
-
-	// Always update the queue so dependents become available on the next call,
-	// even when the task itself returns an error.
-	taskErr := n.Task.Run(ctx)
-
-	s.mu.Lock()
-	// Remove the completed node so Run sees only the remaining work.
-	s.d.RemoveNode(n.Task.ID())
-	delete(s.byID, n.Task.ID())
-
-	// If a concurrent AddTask reset s.step to nil, skip the counter update —
-	// the next RunNext call will rebuild step state from scratch, at which point
-	// this node is already absent from the DAG.
-	if s.step != nil {
-		for _, dep := range dependents {
-			id := dep.Task.ID()
-			s.step.counters[id]--
-			if s.step.counters[id] == 0 {
-				s.step.queue = append(s.step.queue, dep)
-			}
-		}
+		return ctx.Err()
 	}
 
+	n := s.step.queue[0]
+	s.step.queue[0] = nil
+	s.step.queue = s.step.queue[1:]
+
 	s.mu.Unlock()
 
-	return taskErr
+	succeeded := false
+
+	// Deferred so that a task calling runtime.Goexit is recorded as failed too.
+	defer func() { s.finishStep(n, succeeded) }()
+
+	err := runTask(ctx, n.Task)
+	succeeded = err == nil
+
+	return err
 }
 
-// drainDependents decrements the in-degree counter of every node that depends
-// on n and launches any node whose counter reaches zero.
-// adjSnap is a pre-built adjacency snapshot captured before execution starts,
-// so this function never touches the live DAG.
-func drainDependents(
-	n *dag.Node,
-	adjSnap map[uint64][]*dag.Node,
-	counters map[uint64]*atomic.Int32,
-	wg *sync.WaitGroup,
-	runNode func(*dag.Node),
-) {
-	for _, dep := range adjSnap[n.Task.ID()] {
-		if counters[dep.Task.ID()].Add(-1) == 0 {
-			wg.Go(func() { runNode(dep) })
+func (s *Scheduler) finishStep(n *dag.Node, succeeded bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !succeeded {
+		s.step.failed = append(s.step.failed, n)
+
+		return
+	}
+
+	id := n.Task.ID()
+	dependents := s.d.Dependents(id)
+	// Remove the completed node so Run sees only the remaining work.
+	s.d.RemoveNode(id)
+	delete(s.step.counters, id)
+
+	for _, dep := range dependents {
+		depID := dep.Task.ID()
+		s.step.counters[depID]--
+		if s.step.counters[depID] == 0 {
+			s.step.queue = append(s.step.queue, dep)
 		}
 	}
+}
+
+func (st *stepState) add(n *dag.Node) {
+	st.counters[n.Task.ID()] = len(n.Deps)
+	if len(n.Deps) == 0 {
+		st.queue = append(st.queue, n)
+	}
+
+	st.queue = append(st.queue, st.failed...)
+	st.failed = nil
+}
+
+type nodeState struct {
+	pending  atomic.Int32
+	poisoned atomic.Bool // a dependency failed or was skipped
+}
+
+type execution struct {
+	dependents map[uint64][]*dag.Node
+	states     map[uint64]*nodeState
+	wg         sync.WaitGroup
+	cancelled  atomic.Bool
+	mu         sync.Mutex
+	errs       []error
+}
+
+func newExecution(snap *dag.GraphSnapshot) *execution {
+	backing := make([]nodeState, len(snap.InDeg))
+	e := &execution{
+		dependents: snap.Dependents,
+		states:     make(map[uint64]*nodeState, len(snap.InDeg)),
+	}
+
+	i := 0
+	for id, deg := range snap.InDeg {
+		backing[i].pending.Store(int32(deg))
+		e.states[id] = &backing[i]
+		i++
+	}
+
+	return e
+}
+
+func (e *execution) start(ctx context.Context, n *dag.Node) {
+	e.wg.Go(func() { e.runNode(ctx, n) })
+}
+
+func (e *execution) runNode(ctx context.Context, n *dag.Node) {
+	if ctx.Err() != nil {
+		e.cancelled.Store(true)
+		e.release(ctx, n, true)
+
+		return
+	}
+
+	if e.states[n.Task.ID()].poisoned.Load() {
+		e.release(ctx, n, true)
+
+		return
+	}
+
+	var err error
+
+	// If the task calls runtime.Goexit, runTask never returns and only deferred
+	// calls still run, so exited stays true.
+	exited := true
+
+	defer func() {
+		if exited {
+			err = taskError(n.Task, errGoexit)
+		}
+
+		if err != nil {
+			e.addError(err)
+		}
+
+		e.release(ctx, n, err != nil)
+	}()
+
+	err = runTask(ctx, n.Task)
+	exited = false
+}
+
+func (e *execution) addError(err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.errs = append(e.errs, err)
+}
+
+func (e *execution) release(ctx context.Context, n *dag.Node, poison bool) {
+	for _, dep := range e.dependents[n.Task.ID()] {
+		st := e.states[dep.Task.ID()]
+		// Mark before decrementing, so the dependent sees it when it starts.
+		if poison {
+			st.poisoned.Store(true)
+		}
+
+		if st.pending.Add(-1) == 0 {
+			e.start(ctx, dep)
+		}
+	}
+}
+
+func runTask(ctx context.Context, t dag.Task) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = &PanicError{Value: r, Stack: debug.Stack()}
+		}
+
+		if err != nil {
+			err = taskError(t, err)
+		}
+	}()
+
+	return t.Run(ctx)
+}
+
+func taskError(t dag.Task, err error) error {
+	return fmt.Errorf("scheduler: task %q (id=%d): %w", t.Name(), t.ID(), err)
 }
