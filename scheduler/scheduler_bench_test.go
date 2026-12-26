@@ -83,6 +83,36 @@ func BenchmarkRun_1000Tasks(b *testing.B) {
 	}
 }
 
+// BenchmarkRunNext_InterleavedAddTask adds one task before each RunNext call
+// while many others are pending. Time per task should not depend on how many.
+func BenchmarkRunNext_InterleavedAddTask(b *testing.B) {
+	noop := func(context.Context) error { return nil }
+
+	for _, pending := range []uint64{100, 1000, 10000} {
+		b.Run(fmt.Sprintf("pending=%d", pending), func(b *testing.B) {
+			s := scheduler.New()
+			for id := range pending {
+				if err := s.AddTask(dag.Func(id, "pending", noop)); err != nil {
+					b.Fatalf("AddTask: %v", err)
+				}
+			}
+
+			b.ReportAllocs()
+
+			id := pending
+			for b.Loop() {
+				if err := s.AddTask(dag.Func(id, "added", noop)); err != nil {
+					b.Fatalf("AddTask: %v", err)
+				}
+				if err := s.RunNext(context.Background()); err != nil {
+					b.Fatalf("RunNext: %v", err)
+				}
+				id++
+			}
+		})
+	}
+}
+
 // sampleDeps returns n distinct dag.Task values drawn at random from pool
 // using a partial Fisher-Yates shuffle. If n ≥ len(pool) the whole pool is
 // returned.

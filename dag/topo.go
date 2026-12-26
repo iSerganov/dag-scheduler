@@ -65,77 +65,58 @@ func (d *DAG) Sort() ([]*Node, error) {
 //
 // Returns ErrCycle if the graph is not acyclic.
 func (d *DAG) SortAndSnapshot() (*GraphSnapshot, error) {
-	// Snapshot everything under a single read lock.
 	d.mu.RLock()
 	n := len(d.nodes)
-	nodeMap := make(map[uint64]*Node, n)
-	maps.Copy(nodeMap, d.nodes)
+	inDeg := maps.Clone(d.inDeg)
+	dependents := make(map[uint64][]*Node, n)
+	queue := make([]*Node, 0, n)
 
-	inDeg := make(map[uint64]int, len(d.inDeg))
-	maps.Copy(inDeg, d.inDeg)
+	// Phase 1 — seed the queue while copying the edges.
+	for id, node := range d.nodes {
+		if inDeg[id] == 0 {
+			queue = append(queue, node)
+		}
 
-	adjIDs := make(map[uint64][]uint64, len(d.adj))
-
-	for id, succs := range d.adj {
-		cp := make([]uint64, len(succs))
-		copy(cp, succs)
-		adjIDs[id] = cp
-	}
-
-	d.mu.RUnlock()
-
-	// Build the Dependents map (id → []*Node) from the adj-ID snapshot so the
-	// caller never has to call Dependents in a separate lock acquisition.
-	dependents := make(map[uint64][]*Node, len(adjIDs))
-
-	for id, succIDs := range adjIDs {
-		if len(succIDs) > 0 {
+		if succIDs := d.adj[id]; len(succIDs) > 0 {
 			nodes := make([]*Node, len(succIDs))
 			for i, sid := range succIDs {
-				nodes[i] = nodeMap[sid]
+				nodes[i] = d.nodes[sid]
 			}
 
 			dependents[id] = nodes
 		}
 	}
 
+	d.mu.RUnlock()
+
 	// Run Kahn on a work copy so InDeg remains an unmodified snapshot for
 	// the caller.
 	inDegWork := maps.Clone(inDeg)
 
-	// Phase 1 — seed with zero in-degree nodes.
-	queue := make([]*Node, 0, n)
-
-	for id, node := range nodeMap {
-		if inDegWork[id] == 0 {
-			queue = append(queue, node)
-		}
-	}
-
-	// Phase 2 — BFS drain using an index pointer (O(1) dequeue, no slice shift).
-	sorted := make([]*Node, 0, n)
+	// Phase 2 — BFS drain. Each node is enqueued once, in topological order, so
+	// the drained queue is the result.
 	head := 0
 
 	for head < len(queue) {
 		curr := queue[head]
 		head++
-		sorted = append(sorted, curr)
 
-		for _, succID := range adjIDs[curr.Task.ID()] {
-			inDegWork[succID]--
-			if inDegWork[succID] == 0 {
-				queue = append(queue, nodeMap[succID])
+		for _, succ := range dependents[curr.Task.ID()] {
+			id := succ.Task.ID()
+			inDegWork[id]--
+			if inDegWork[id] == 0 {
+				queue = append(queue, succ)
 			}
 		}
 	}
 
 	// Phase 3 — cycle detection.
-	if len(sorted) != n {
-		return nil, fmt.Errorf("%w: %d node(s) involved", ErrCycle, n-len(sorted))
+	if len(queue) != n {
+		return nil, fmt.Errorf("%w: %d node(s) involved", ErrCycle, n-len(queue))
 	}
 
 	return &GraphSnapshot{
-		Sorted:     sorted,
+		Sorted:     queue,
 		InDeg:      inDeg,
 		Dependents: dependents,
 	}, nil

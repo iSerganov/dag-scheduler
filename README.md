@@ -257,12 +257,13 @@ _ = s.AddTask(validate, download)
 _ = s.AddTask(process,  validate, download) // two dependencies
 ```
 
-Registering a task with a duplicate ID or an unregistered dependency returns an
-error.  The Scheduler remains fully usable after such an error -- no partial
+Registering a task with a duplicate ID returns an error wrapping
+`dag.ErrNodeExists`; an unregistered dependency returns one wrapping
+`dag.ErrNodeNotFound`.  The Scheduler remains fully usable after such an error -- no partial
 state is written.
 
-Calling `AddTask` after `RunNext` has been used resets the step-execution state,
-so the next `RunNext` call traverses the updated graph from the beginning.
+`AddTask` can be called between `RunNext` calls: the new task joins the current
+step-by-step execution, and failed tasks are queued to run again.
 
 ### Full parallel execution: Run
 
@@ -279,12 +280,19 @@ synchronisation.
 
 **Error and cancellation behaviour**
 
-- If any task returns a non-nil error, the first such error is captured and
-  returned after the graph drains.  Subsequent errors are discarded.
-- When a task fails or `ctx` is cancelled, all tasks that depend on the failed
-  or cancelled task are skipped (their `Run` method is never called), but the
-  WaitGroup is still decremented for every skipped node so `Run` always
-  terminates.
+- If tasks fail, their errors are combined with `errors.Join` and returned after
+  the graph drains.  Each one names its task, for example
+  `scheduler: task "lint" (id=2): exit status 1`, and wraps the original error,
+  so match it with `errors.Is` or `errors.As`, not `==`.
+- When a task fails, every task that depends on it, directly or transitively,
+  is skipped (its `Run` method is never called).  Tasks that do not depend on
+  the failed task still run.
+- When `ctx` is cancelled, tasks that have not started yet are skipped and `Run`
+  returns `ctx.Err()`, unless a task failed, in which case it returns the
+  task errors instead.  If every task had already run, cancellation is not an error.
+- A panic inside a task is recovered and treated as a failure, reported as a
+  `*scheduler.PanicError` holding the panic value and the stack trace.  A task
+  that calls `runtime.Goexit` has also failed.
 - `Run` returns `ErrTaskInProgress` immediately if `RunNext` is concurrently
   executing a task.
 
@@ -301,7 +309,10 @@ returns.  Repeated calls step through the entire DAG:
 for {
     err := s.RunNext(ctx)
     if errors.Is(err, scheduler.ErrExhausted) {
-        break // all tasks have been executed
+        break // no task is ready to run
+    }
+    if ctx.Err() != nil {
+        return ctx.Err() // cancelled: every further call would fail too
     }
     if err != nil {
         log.Printf("task failed: %v", err)
@@ -314,15 +325,19 @@ for {
 
 Step state is initialised lazily on the first `RunNext` call and is shared
 across calls, so the scheduler remembers which tasks have already been executed.
-Calling `AddTask` invalidates the state; the next `RunNext` call reinitialises
-it against the updated graph.
+Calling `AddTask` adds the new task to that state without rebuilding it.
 
 **Error behaviour**
 
-When a task fails, `RunNext` returns the error immediately but still enqueues
-the task's dependents so that stepping can continue.  This differs from `Run`,
-which skips dependents on failure -- the difference gives callers of `RunNext`
-full control over whether to abort or continue after an error.
+When a task returns an error or panics, `RunNext` returns the error and, like
+`Run`, skips the task's dependents.  Independent tasks can still be stepped
+through; `RunNext` returns `ErrExhausted` once only the failed task and the tasks
+blocked by it remain.  The failed task stays registered, so a later `Run`, or
+`RunNext` after the next `AddTask`, runs it again.
+
+If `ctx` is already cancelled, `RunNext` returns `ctx.Err()` without running a
+task, and the task stays queued for the next call.  Loops that continue after an
+error must therefore stop when `ctx.Err() != nil`, or they never end.
 
 **Concurrency**
 
@@ -352,7 +367,7 @@ cycle.
 
 | Error | Condition |
 |---|---|
-| `scheduler.ErrExhausted` | All tasks have been executed; returned by `RunNext`. |
+| `scheduler.ErrExhausted` | No task is ready: all have been executed, or the rest are blocked by a failed task; returned by `RunNext`. |
 | `scheduler.ErrTaskInProgress` | A concurrent `Run` or `RunNext` call is still executing a task. |
 
 ---
@@ -405,8 +420,10 @@ if err := s.Run(ctx); err != nil {
         // a concurrent Run or RunNext is active
     case errors.Is(err, dag.ErrCycle):
         // the graph has a cycle
+    case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+        // ctx was cancelled before every task could start
     default:
-        // a task's Run method returned this error
+        // a task's Run method returned this error or panicked
     }
 }
 ```
@@ -419,10 +436,12 @@ for {
     err := s.RunNext(ctx)
     switch {
     case errors.Is(err, scheduler.ErrExhausted):
-        fmt.Println("all tasks completed")
+        fmt.Println("no more tasks to run")
         return nil
     case errors.Is(err, scheduler.ErrTaskInProgress):
         return fmt.Errorf("concurrent execution detected: %w", err)
+    case ctx.Err() != nil:
+        return ctx.Err()
     case err != nil:
         log.Printf("task error (continuing): %v", err)
     }
